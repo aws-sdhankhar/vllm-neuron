@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Created by Neuron Agentic Development (NAD)
 # The static slot loop with out-of-range-skipped expert DMAs follows the pattern of TrnRT (RunanywhereAI/trnrt,
 # Apache-2.0) commit 0633bf3, trnrt/kernels/moe_dedupe.py (moe_tiles_pairs_v1) and trnrt/kernels/shell.py
 # (dma_slot, kernel_rev); the code here is written for Gemma 4's BF16 GeGLU experts and is not copied.
@@ -41,8 +40,10 @@ identified. Error against an fp32 reference, as a ratio to the error of the torc
 - 26B-A4B at expert parallel 4 (E_L = 32, I = 704, H 2816), ``nki.simulate``, T = 1 - 32: R 0.52 - 0.58; on trn2 with
   real weights (LNC 2): R <= 0.772, padding rows exactly 0.
 
-Padding rows: with all-zero affinities a row routes to no expert, so it costs no weight traffic. ``moe.py`` does not
-zero the affinities of decode padding rows (the ``moe_tkg`` paths compute every row on its own as well).
+Padding rows: with all-zero affinities a row routes to no expert, so it costs no weight traffic. On the ``sel`` path
+``moe.py`` zeroes the affinities of decode padding rows (``zero_padding_rows`` with ``token_valid_from_slots`` of the
+layer's ``slot_mapping``); otherwise a padding row that carries top-k affinities would be routed like a real token
+(its output is discarded, but it adds weight reads and raises the routed-expert count at large padded buckets).
 """
 
 import zlib
@@ -73,6 +74,41 @@ def _ranges(n: int, step: int):
     return [(lo, min(step, n - lo)) for lo in range(0, n, step)]
 
 
+SBUF_PARTITION_BYTES = 192 * 1024  # trn2: 24 MiB SBUF over 128 partitions
+SBUF_BUDGET = SBUF_PARTITION_BYTES  # sbuf_bytes over-counts (not all tiles live at once), so no extra margin
+
+
+def sbuf_bytes(T: int, H: int, I: int, E_L: int) -> int:
+    """Upper bound of the kernel's SBUF use per partition: every tile is allocated on all 128 partitions, so a tile
+    costs its free size times the dtype size; the sum assumes all tiles live at once and S = E_L (the largest slot
+    count). At the 26B-A4B TP 4 shape (H 3072, I 176, E_L 128, T 128) this is about 89 KiB; the expert-parallel 4 shape (H 2816,
+    I 704, E_L 32), which compiled and ran on trn2, about 158 KiB. It grows with I through
+    the gate/up ring (GU_RING x GU_CHUNK x 2I bf16) and the two down buffers (2 x ceil(I / 128) x H bf16): at I = 2048,
+    H = 3072 those two alone need 128 + 192 KiB, more than the 192 KiB partition, so such shapes fall back (``moe.py``
+    then takes the moe_tkg or torch path) instead of failing in the compiler."""
+    HJ, S, NIT, hw = H // P, E_L, -(-I // P), H // 2
+    GR = min(GU_RING, max(1, HJ // GU_CHUNK))
+    f32_cols = (
+        hw + T + 1 + 1 + E_L + 1 + S + S + S + 1 + S + S + 2 * H + PSUM_F
+    )  # rcv, plan, A, acc x 2, gl
+    bf16_cols = (
+        T
+        + 1
+        + E_L
+        + S
+        + 1
+        + T * HJ
+        + GR * GU_CHUNK * 2 * I
+        + 2 * NIT * H
+        + I
+        + NIT * T
+        + hw
+        + H
+    )
+    i32_cols = 1 + E_L + S + 1 + S
+    return 4 * f32_cols + 2 * bf16_cols + 4 * i32_cols
+
+
 def supported(T: int, H: int, I: int, E_L: int) -> bool:
     return (
         1 <= T <= MAX_TOKENS
@@ -80,6 +116,7 @@ def supported(T: int, H: int, I: int, E_L: int) -> bool:
         and (H // P) % GU_CHUNK == 0
         and I <= 4 * PSUM_F
         and E_L <= P
+        and sbuf_bytes(T, H, I, E_L) <= SBUF_BUDGET
     )
 
 
@@ -402,9 +439,16 @@ else:
 
 def kernel_rev() -> int:
     """CRC-32 of this module's source: passed as the kernel's static ``rev`` so that an edited kernel never reuses a
-    stale NEFF (the compile-cache key hashes the graph, not the NKI source)."""
-    with open(__file__, "rb") as f:
-        return zlib.crc32(f.read())
+    stale NEFF (the compile-cache key hashes the graph, not the NKI source). 0 when the source file cannot be read."""
+    path = globals().get("__file__")
+    try:
+        with open(path, "rb") as f:
+            return zlib.crc32(f.read())
+    except (
+        TypeError,
+        OSError,
+    ):  # no readable source file (zip or frozen install): no source key
+        return 0
 
 
 # =============================================================================
@@ -470,6 +514,12 @@ def emulate(
         y = inter @ down_w[e].float()
         accs[s % 2] += y * a[:, e : e + 1]
     return (accs[0] + accs[1]).to(torch.float32 if rounding == "fp32" else x.dtype)
+
+
+def zero_padding_rows(aff: torch.Tensor, token_valid: torch.Tensor) -> torch.Tensor:
+    """Zero the affinities of decode padding rows (``token_valid`` False), so they route to no expert and load no
+    weights. Real rows are multiplied by 1 (unchanged bits)."""
+    return aff * token_valid.reshape(-1, 1).to(aff.dtype)
 
 
 def token_valid_from_slots(slot_mapping: torch.Tensor, block_size: int) -> torch.Tensor:

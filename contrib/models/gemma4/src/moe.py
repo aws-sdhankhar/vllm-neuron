@@ -302,12 +302,14 @@ class Gemma4MoE(nn.Module):
         is_prefill: bool,
         positions: torch.Tensor | None = None,
         real_tokens: torch.Tensor | None = None,
+        token_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """This rank's partial expert output ``[T, H]``.
 
         ``residual``: the raw residual (router input), ``expert_input``: ``pre_feedforward_layernorm_2(residual)``; both
         hold every token (the layer all-gathers the prefill shard first). ``positions``: ``[T]`` positions of those
-        tokens (prefill).
+        tokens (prefill). ``token_valid``: ``[T]`` bool, False on decode bucket padding rows (passed only with
+        ``GEMMA4_MOE_DECODE=sel``).
 
         On the ``moe_cte`` prefill path, bucket padding rows get zero affinities (``prefill_padding_mask``), so they
         take no expert block, as the plugin's gpt-oss model does with ``padding_mask``. Routed like real rows, the
@@ -325,7 +327,11 @@ class Gemma4MoE(nn.Module):
 
         path = self.prefill_path(x) if is_prefill else self.decode_path(x)
         if path == "sel":
-            from .kernels.moe_sel_decode import moe_sel_decode
+            from .kernels.moe_sel_decode import moe_sel_decode, zero_padding_rows
+
+            if token_valid is not None:
+                # Padding rows route to no expert, so they load no expert weights.
+                affinities = zero_padding_rows(affinities, token_valid)
 
             # Every rank holds all experts (I-sharding), so the expert group is 0. The affinities are passed
             # in bf16 (moe_tkg takes them in float32).

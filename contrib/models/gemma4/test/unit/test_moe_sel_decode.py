@@ -8,7 +8,10 @@ CPU (torch only, no vLLM / nki):
   a control that skips one routed expert does not;
 - the kernel's arithmetic (``emulate()``) is within 1.2x of the torch BF16 experts' error against an fp32 reference
   (three-way ratio R), padding rows (all-zero affinities) are exactly 0;
-- the static slot count covers the worst-case routing.
+- the static slot count covers the worst-case routing; ``supported()`` rejects shapes over the SBUF budget;
+- decode padding rows that still carry top-k affinities are zeroed by ``zero_padding_rows`` (as ``moe.py`` does on the
+  ``sel`` path), so they route to no expert, and the real rows' output is unchanged bit for bit;
+- ``kernel_rev()`` falls back to 0 without a readable source file.
 
 Simulator (``NKI_SIMULATOR=1``, needs ``nki``): ``nki.simulate`` of the kernel meets the same R bound, with no NaN and
 exact zeros on padding rows and on the padded H columns. The simulator is not bit-equal to ``emulate()`` (up to about
@@ -105,6 +108,55 @@ def test_slot_count_covers_worst_case_routing(T: int) -> None:
         assert s >= min(E, T * TOPK) and s % npg == 0
     assert K.supported(T, HP, I_R, E)
     assert not K.supported(K.MAX_TOKENS + 1, HP, I_R, E)
+
+
+BLOCK = 32
+
+
+def _pad_slots(T: int, pad: int) -> torch.Tensor:
+    """Decode slot_mapping: real rows in blocks >= 1, padding rows on the null block (0) or PAD_SLOT_ID (-1)."""
+    slots = torch.arange(T) + 5 * BLOCK
+    for i, t in enumerate(range(T - pad, T)):
+        slots[t] = -1 if i % 2 else 0
+    return slots
+
+
+@pytest.mark.parametrize("T, pad", [(4, 1), (8, 3), (32, 7)])
+def test_padding_rows_with_affinities_route_nowhere(T: int, pad: int) -> None:
+    x, gu, dn, aff = _inputs(
+        T, seed=400 + T + pad
+    )  # every row, padding included, carries top-k affinities
+    valid = K.token_valid_from_slots(_pad_slots(T, pad), BLOCK)
+    assert valid.tolist() == [True] * (T - pad) + [False] * pad
+    masked = K.zero_padding_rows(aff, valid)
+    assert torch.count_nonzero(masked[T - pad :]) == 0
+    assert torch.equal(masked[: T - pad], aff[: T - pad])
+    # Unmasked, the padding rows route like real tokens (output nonzero, more routed experts).
+    routed = lambda a: int((a != 0).any(0).sum())  # noqa: E731
+    assert routed(masked) <= routed(aff)
+    assert torch.count_nonzero(K.emulate(x, gu, dn, aff, 0, TOPK)[T - pad :]) > 0
+    out = K.emulate(x, gu, dn, masked, 0, TOPK)
+    assert torch.count_nonzero(out[T - pad :]) == 0
+    ref = K.emulate(x[: T - pad], gu, dn, aff[: T - pad], 0, TOPK)
+    assert torch.equal(out[: T - pad], ref)
+
+
+def test_supported_respects_sbuf_budget() -> None:
+    for T in (1, 32, 128):
+        assert K.supported(T, HP, I_R, E)  # 26B-A4B TP 4
+    assert K.supported(128, 2816, 704, 32)  # expert parallel 4, ran on trn2
+    assert K.sbuf_bytes(128, HP, 2048, E) > K.SBUF_BUDGET
+    assert not K.supported(
+        1, HP, 2048, E
+    )  # I = 2048 (4 * PSUM_F) exceeds SBUF: falls back
+
+
+def test_kernel_rev_without_source(monkeypatch) -> None:
+    assert K.kernel_rev() != 0
+    monkeypatch.setitem(K.__dict__, "__file__", None)
+    assert K.kernel_rev() == 0
+    monkeypatch.setitem(K.__dict__, "__file__", "/nonexistent/moe_sel_decode.py")
+    assert K.kernel_rev() == 0
 
 
 @pytest.mark.skipif(
