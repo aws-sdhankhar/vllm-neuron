@@ -106,8 +106,11 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `GEMMA4_MOE_DECODE=sel` uses `moe_sel_decode.py` instead: an on-chip plan (routed flags, prefix count, slot matrix) picks the
   routed experts of the step, each slot's weights come by DMA at a runtime offset and an empty slot's DMA is skipped
   (`oob_mode=skip`), so only routed experts are read whatever the batch. Contract: bf16, `gate_up [E_L, H_p, 2, I_p]`,
-  `down [E_L, I_p, H_p]`, `H_p % 256 == 0`, `I_p <= 2048`, `E_L <= 128`, T <= 128, bf16 affinities `[T, E]` (POST_SCALE,
-  zero rows route to nothing), LNC 1 or 2. Design, NaN-safety argument and measured error in the module docstring.
+  `down [E_L, I_p, H_p]`, `H_p % 256 == 0`, `I_p <= 2048`, `E_L <= 128`, T <= 128, and the shape within the SBUF budget
+  (`sbuf_bytes() <= 192 KiB` per partition, an upper bound over all tiles: 88.6 KiB at the 26B-A4B TP 4 shape, 158.2 KiB at
+  EP 4; `I_p` 2048 at `H_p` 3072 needs 370 KiB, so `supported()` is False and the layer falls back to the default path),
+  bf16 affinities `[T, E]` (POST_SCALE, zero rows route to nothing; on the `sel` path `moe.py` zeroes decode padding rows),
+  LNC 1 or 2. Design, NaN-safety argument and measured error in the module docstring.
 - Hardware: compiled and ran unchanged on Trn2 (`trn2.3xlarge`) and Trn3 (`trn3-dev1.48xlarge`) with neuronx-cc 2.29, inside the
   26B-A4B model (accuracy and throughput in the top-level README). Standalone on Trn2 it is bitwise deterministic and within
   4.3e-3 relative L2 of an FP32 reference at the 26B-A4B rank shape.

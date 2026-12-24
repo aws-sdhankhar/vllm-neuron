@@ -32,8 +32,11 @@ Kernel structure (all static code, no runtime control flow):
      ``nki.lnc.sendrecv`` (fp32). The design intent is that grid 1 and grid 2 give the same bits.
 
 ``emulate()`` states this arithmetic in torch. It is not a bit-exact model of the compiled kernel: in
-``nki.simulate`` the kernel can differ from it by up to about 1e-3 (max abs, on near-zero elements), cause not
-identified. Error against an fp32 reference, as a ratio to the error of the torch BF16 experts (three-way ratio R):
+``nki.simulate`` the kernel differs from it on 0 - 0.24 % of output elements (T = 1 - 32, test inputs). Away from zero
+each difference is at most one bf16 rounding step of the element (max abs about 1e-3 at |y| about 0.13); the few
+larger relative differences (up to 9 elements per case) are on near-zero outputs (|y| <= 1.4e-3, under 2 % of the
+output RMS), where the fp32 sums cancel. In absolute terms every difference is <= 1.8 bf16 steps of the output RMS and
+||d|| / ||y|| <= 1.7e-4. ``test_nki_simulate_error_ratio`` bounds this. Error against an fp32 reference, as a ratio to the error of the torch BF16 experts (three-way ratio R):
 
 - 26B-A4B at TP 4 (``moe.py``: E_L = 128, I = 176, H 3072 padded), ``nki.simulate``, T = 1 - 32: R 0.48 - 0.55, no
   NaN, padding rows and the padded H columns exactly 0.

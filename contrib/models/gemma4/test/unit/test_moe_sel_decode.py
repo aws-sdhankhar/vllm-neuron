@@ -14,8 +14,10 @@ CPU (torch only, no vLLM / nki):
 - ``kernel_rev()`` falls back to 0 without a readable source file.
 
 Simulator (``NKI_SIMULATOR=1``, needs ``nki``): ``nki.simulate`` of the kernel meets the same R bound, with no NaN and
-exact zeros on padding rows and on the padded H columns. The simulator is not bit-equal to ``emulate()`` (up to about
-1e-3 max abs), so bit equality is not asserted. Simulator results only; hardware validation is separate.
+exact zeros on padding rows and on the padded H columns. The simulator is not bit-equal to ``emulate()``; the test
+bounds the difference per element (one bf16 step of the element plus 4 bf16 steps of the output RMS, for near-zero
+outputs) and to 1e-3 of the output norm. Simulator results only;
+hardware validation is separate.
 
     pytest --noconftest contrib/models/gemma4/test/unit/test_moe_sel_decode.py -v
     NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_sel_decode.py -v
@@ -131,8 +133,11 @@ def test_padding_rows_with_affinities_route_nowhere(T: int, pad: int) -> None:
     masked = K.zero_padding_rows(aff, valid)
     assert torch.count_nonzero(masked[T - pad :]) == 0
     assert torch.equal(masked[: T - pad], aff[: T - pad])
+
     # Unmasked, the padding rows route like real tokens (output nonzero, more routed experts).
-    routed = lambda a: int((a != 0).any(0).sum())  # noqa: E731
+    def routed(a):
+        return int((a != 0).any(0).sum())
+
     assert routed(masked) <= routed(aff)
     assert torch.count_nonzero(K.emulate(x, gu, dn, aff, 0, TOPK)[T - pad :]) > 0
     out = K.emulate(x, gu, dn, masked, 0, TOPK)
@@ -180,3 +185,15 @@ def test_nki_simulate_error_ratio(T: int, pad: int) -> None:
     assert torch.count_nonzero(y[:, H:]) == 0
     if pad:
         assert torch.count_nonzero(y[T - pad :]) == 0
+    # Difference to emulate(): one bf16 step of the element, plus 4 bf16 steps of the output RMS for near-zero
+    # outputs where the fp32 sums cancel (measured: <= 1.8), and small against the output norm.
+    em = K.emulate(x, gu, dn, aff, 0, TOPK).float()
+    yf = y.float()
+    d = (yf - em).abs()
+    eps = torch.finfo(torch.bfloat16).eps
+    step = eps * torch.maximum(yf.abs(), em.abs()) + 4 * eps * em.pow(2).mean().sqrt()
+    assert (d <= step).all(), (
+        f"max |sim - emulate| / bound = {(d / step).max().item():.2f} > 1"
+    )
+    rel = (d.norm() / em.norm()).item()
+    assert rel <= 1e-3, f"||sim - emulate|| / ||emulate|| = {rel:.2e} > 1e-3"
